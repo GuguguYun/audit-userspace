@@ -13,7 +13,7 @@
 
 /* uid 4444 fails with EIO, every other uid and gid has no account */
 #define ERROR_UID 4444
-static unsigned int pw_calls, pw_error_calls, gr_calls;
+static unsigned int pw_calls, pw_error_calls, gr_calls, name_calls;
 
 static int pw_lookup(uid_t uid)
 {
@@ -39,6 +39,16 @@ int __wrap_getpwuid_r(uid_t uid, struct passwd *pwd, char *buf,
 	return pw_lookup(uid);
 }
 
+/* No user names exist either */
+int __wrap_getpwnam_r(const char *name, struct passwd *pwd, char *buf,
+		      size_t buflen, struct passwd **result)
+{
+	(void)name; (void)pwd; (void)buf; (void)buflen;
+	name_calls++;
+	*result = NULL;
+	return 0;
+}
+
 int __wrap_getgrgid_r(gid_t gid, struct group *grp, char *buf,
 		      size_t buflen, struct group **result)
 {
@@ -54,7 +64,8 @@ int __wrap_getgrgid_r(gid_t gid, struct group *grp, char *buf,
  * Each id without an account must go to NSS once and still read as
  * unknown(<id>). A lookup error must not be cached, and the cached miss
  * must not make "unknown(<id>)" resolve as a user name.
- * Returns 0 on success or aborts through assert().
+ * Returns 0 on success, 1 when lookups are repeated, or aborts through
+ * assert().
  */
 int main(void)
 {
@@ -81,25 +92,30 @@ int main(void)
 			if (auparse_first_field(au) <= 0)
 				continue;
 			do {
-				const char *val = auparse_interpret_field(au);
 				int type = auparse_get_field_type(au);
+				const char *raw = auparse_get_field_str(au);
+				const char *val = auparse_interpret_field(au);
+				char want[32];
 
-				assert(val != NULL);
-				if (type == AUPARSE_TYPE_UID &&
-				    strcmp(val, "unknown(4444)") == 0)
-					errs++;
-				else if (type == AUPARSE_TYPE_UID) {
-					assert(strcmp(val, "unknown(4242)") == 0);
-					uids++;
-				} else if (type == AUPARSE_TYPE_GID) {
-					assert(strcmp(val, "unknown(4343)") == 0);
+				if (type != AUPARSE_TYPE_UID &&
+				    type != AUPARSE_TYPE_GID)
+					continue;
+				assert(raw != NULL && val != NULL);
+				snprintf(want, sizeof(want), "unknown(%s)", raw);
+				assert(strcmp(val, want) == 0);
+				if (type == AUPARSE_TYPE_GID)
 					gids++;
-				}
+				else if (strcmp(raw, "4444") == 0)
+					errs++;
+				else
+					uids++;
 			} while (auparse_next_field(au) > 0);
 		} while (auparse_next_record(au) > 0);
 	}
 	assert(uids == 9 && errs == 2 && gids == 9);
+	// Asked of NSS, not answered from the cached miss
 	assert(lookup_uid_from_name(au, "unknown(4242)") == (uid_t)-1);
+	assert(name_calls == 1);
 	auparse_destroy(au);
 
 	if (pw_calls != 1 || gr_calls != 1 || pw_error_calls != 2) {
