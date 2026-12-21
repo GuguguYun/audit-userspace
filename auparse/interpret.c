@@ -780,17 +780,30 @@ static const char *aulookup_uid(auparse_state_t *au, uid_t uid,
 		if (q_node->uid == uid && q_node->name)
 			name = q_node->name;
 		else {
-			struct passwd *pw;
-			pw = getpwuid(uid);
-			if (pw) {
+			struct passwd pwd, *result;
+			char nss_buf[NSS_BUFSIZE];
+			int rc;
+
+			rc = getpwuid_r(uid, &pwd, nss_buf, sizeof(nss_buf),
+					&result);
+			if (rc == 0 && result) {
 				free(q_node->name);
-				q_node->name = strdup(pw->pw_name);
+				q_node->name = strdup(result->pw_name);
 				if (q_node->name) {
 					unsigned int key = hash_name(q_node->name) % au->uid_cache->total;
 					au->uid_cache->name_hash->array[key] = q_node;
 					q_node->uid = uid;
 					name = q_node->name;
 				}
+			} else if (rc == 0) {
+				// Cache the miss too, or every field with this
+				// uid goes back to NSS. It is not added to
+				// name_hash, so name lookups still miss.
+				char miss[32];
+
+				snprintf(miss, sizeof(miss), "unknown(%d)", uid);
+				free(q_node->name);
+				q_node->name = strdup(miss);
 			}
 		}
 	}
@@ -893,6 +906,13 @@ static const char *aulookup_gid(auparse_state_t *au, gid_t gid,
 					q_node->uid = gid;
 					name = q_node->name;
 				}
+			} else if (rc == 0) {
+				// Cache the miss, as aulookup_uid does
+				char miss[32];
+
+				snprintf(miss, sizeof(miss), "unknown(%d)", gid);
+				free(q_node->name);
+				q_node->name = strdup(miss);
 			}
 		}
 	}
