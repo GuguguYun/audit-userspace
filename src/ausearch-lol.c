@@ -42,17 +42,37 @@ static time_t eoe_timeout = EOE_TIMEOUT;
 
 void lol_create(lol *lo)
 {
-	int size = ARRAY_LIMIT * sizeof(lolnode);
+	int i, size = ARRAY_LIMIT * sizeof(lolnode);
 
 	lo->maxi = -1;
 	lo->limit = ARRAY_LIMIT;
+	lo->nevents = 0;
+	lo->nempty = 0;
+	lo->oldest = LONG_MAX;
 	lo->array = (lolnode *)malloc(size);
-	if (lo->array == NULL) {
+	lo->buckets = malloc(ARRAY_LIMIT * sizeof(int));
+	lo->events = malloc(ARRAY_LIMIT * sizeof(int));
+	lo->empty = malloc(ARRAY_LIMIT * sizeof(int));
+	if (lo->array == NULL || lo->buckets == NULL || lo->events == NULL ||
+	    lo->empty == NULL) {
 		fprintf(stderr, "Out of memory. Check %s file, %d line", __FILE__, __LINE__);
+		free(lo->array);
+		free(lo->buckets);
+		free(lo->events);
+		free(lo->empty);
+		lo->array = NULL;
+		lo->buckets = NULL;
+		lo->events = NULL;
+		lo->empty = NULL;
 		lo->limit = 0;
 		return;
 	}
 	memset(lo->array, 0, size);
+	for (i = 0; i < ARRAY_LIMIT; i++) {
+		lo->buckets[i] = -1;
+		lo->empty[i] = i;
+	}
+	lo->nempty = ARRAY_LIMIT;
 }
 
 void lol_clear(lol *lo)
@@ -66,48 +86,17 @@ void lol_clear(lol *lo)
 		}
 	}
 	free(lo->array);
+	free(lo->buckets);
+	free(lo->events);
+	free(lo->empty);
 	lo->array = NULL;
+	lo->buckets = NULL;
+	lo->events = NULL;
+	lo->empty = NULL;
 	lo->maxi = -1;
-}
-
-/*
- * lol_append - add an event list to the table of in-progress events
- * @lo: table that will own the event list on success
- * @l: completed event list to add
- *
- * Returns: 0 on success or -1 when the table cannot grow.  The caller
- * retains ownership of l on failure.
- */
-static int lol_append(lol *lo, llist *l)
-{
-	int i;
-	size_t new_size;
-	lolnode *ptr;
-
-	for(i=0; i<lo->limit; i++) {
-		lolnode *cur = &lo->array[i];
-		if (cur->status == L_EMPTY) {
-			cur->l = l;
-			cur->status = L_BUILDING;
-			if (i > lo->maxi)
-				lo->maxi = i;
-			return 0;
-		}
-	}
-	// Overran the array...lets make it bigger
-	new_size = sizeof(lolnode) * (lo->limit + ARRAY_LIMIT);
-	ptr = realloc(lo->array, new_size);
-	if (ptr) {
-		lo->array = ptr;
-		memset(&lo->array[lo->limit], 0, sizeof(lolnode) * ARRAY_LIMIT);
-		lo->array[i].l = l;
-		lo->array[i].status = L_BUILDING;
-		lo->maxi = i;
-		lo->limit += ARRAY_LIMIT;
-		return 0;
-	}
-
-	return -1;
+	lo->limit = 0;
+	lo->nevents = 0;
+	lo->nempty = 0;
 }
 
 static int str2event(char *s, event *e)
@@ -251,25 +240,251 @@ static int extract_timestamp(const char *b, event *e)
 	return 0;
 }
 
-// This function will check events to see if they are complete
+/*
+ * slot_before - heap order for in use slots
+ * @lo: table holding the slots
+ * @a: index of one slot
+ * @b: index of another slot
+ *
+ * Returns: non-zero when slot a holds the older event.  Equal time stamps
+ * put the lower index first, which is the order a scan of the table finds.
+ */
+static int slot_before(lol *lo, int a, int b)
+{
+	int rc = compare_event_time(&lo->array[a].l->e, &lo->array[b].l->e);
+
+	if (rc)
+		return rc < 0;
+	return a < b;
+}
+
+/*
+ * index_before - heap order for empty slots
+ * @lo: unused
+ * @a: index of one slot
+ * @b: index of another slot
+ *
+ * Returns: non-zero when a is the lower index.
+ */
+static int index_before(lol *lo, int a, int b)
+{
+	(void)lo;
+	return a < b;
+}
+
+typedef int (*before_t)(lol *lo, int a, int b);
+
+/*
+ * heap_push - add a slot index to a binary min heap
+ * @lo: table holding the slots
+ * @heap: heap array, with room for one more entry
+ * @n: number of entries in the heap, incremented
+ * @i: slot index to add
+ * @before: heap order
+ */
+static void heap_push(lol *lo, int *heap, int *n, int i, before_t before)
+{
+	int pos = (*n)++;
+
+	while (pos > 0) {
+		int parent = (pos - 1) / 2;
+
+		if (!before(lo, i, heap[parent]))
+			break;
+		heap[pos] = heap[parent];
+		pos = parent;
+	}
+	heap[pos] = i;
+}
+
+/*
+ * heap_pop - remove the first entry of a binary min heap
+ * @lo: table holding the slots
+ * @heap: heap array, not empty
+ * @n: number of entries in the heap, decremented
+ * @before: heap order
+ *
+ * Returns: the slot index that was first.
+ */
+static int heap_pop(lol *lo, int *heap, int *n, before_t before)
+{
+	int top = heap[0], last = heap[--(*n)], pos = 0;
+
+	while (1) {
+		int child = 2 * pos + 1;
+
+		if (child >= *n)
+			break;
+		if (child + 1 < *n && before(lo, heap[child + 1], heap[child]))
+			child++;
+		if (!before(lo, heap[child], last))
+			break;
+		heap[pos] = heap[child];
+		pos = child;
+	}
+	heap[pos] = last;
+	return top;
+}
+
+/*
+ * bucket_of - hash bucket of an event
+ * @lo: table with at least one bucket
+ * @e: event time stamp
+ *
+ * Returns: pointer to the first index of the bucket's chain.  The node
+ * name is left out of the hash; events_are_equal compares it.
+ */
+static int *bucket_of(lol *lo, const event *e)
+{
+	return &lo->buckets[e->serial % lo->limit];
+}
+
+/*
+ * lol_hash - add a building event to its hash bucket
+ * @lo: table holding the event
+ * @i: index of the event
+ */
+static void lol_hash(lol *lo, int i)
+{
+	int *b = bucket_of(lo, &lo->array[i].l->e);
+
+	lo->array[i].next = *b;
+	*b = i;
+}
+
+/*
+ * lol_grow - make room for ARRAY_LIMIT more events
+ * @lo: table to grow, with no empty slot left
+ *
+ * Returns: 0 on success or -1 when memory runs out.  On failure the table
+ * keeps working at its old size.
+ */
+static int lol_grow(lol *lo)
+{
+	int i, limit = lo->limit + ARRAY_LIMIT;
+	lolnode *array;
+	int *ptr;
+
+	array = realloc(lo->array, sizeof(lolnode) * limit);
+	if (array == NULL)
+		return -1;
+	lo->array = array;
+	ptr = realloc(lo->buckets, sizeof(int) * limit);
+	if (ptr == NULL)
+		return -1;
+	lo->buckets = ptr;
+	ptr = realloc(lo->events, sizeof(int) * limit);
+	if (ptr == NULL)
+		return -1;
+	lo->events = ptr;
+	ptr = realloc(lo->empty, sizeof(int) * limit);
+	if (ptr == NULL)
+		return -1;
+	lo->empty = ptr;
+
+	memset(&lo->array[lo->limit], 0, sizeof(lolnode) * ARRAY_LIMIT);
+	// The empty heap is empty, so ascending indexes make a valid heap
+	for (i = lo->limit; i < limit; i++)
+		lo->empty[lo->nempty++] = i;
+	lo->limit = limit;
+
+	// The bucket count changed, hash the building events again
+	for (i = 0; i < limit; i++)
+		lo->buckets[i] = -1;
+	for (i = 0; i <= lo->maxi; i++)
+		if (lo->array[i].status == L_BUILDING)
+			lol_hash(lo, i);
+	return 0;
+}
+
+/*
+ * lol_find - find the building event that a record belongs to
+ * @lo: table to search
+ * @e: time stamp and node of the record
+ *
+ * Returns: index of the building event with the same time stamp and node,
+ * or -1 if there is none.  There is never more than one.
+ */
+static int lol_find(lol *lo, event *e)
+{
+	int i;
+
+	if (lo->limit == 0)
+		return -1;
+	for (i = *bucket_of(lo, e); i >= 0; i = lo->array[i].next)
+		if (events_are_equal(&lo->array[i].l->e, e))
+			return i;
+	return -1;
+}
+
+/*
+ * lol_complete - mark a building event complete
+ * @lo: table holding the event
+ * @i: index of the event
+ */
+static void lol_complete(lol *lo, int i)
+{
+	int *p = bucket_of(lo, &lo->array[i].l->e);
+
+	while (*p != i)
+		p = &lo->array[*p].next;
+	*p = lo->array[i].next;
+	lo->array[i].status = L_COMPLETE;
+	ready++;
+}
+
+/*
+ * lol_append - add an event list to the table of in-progress events
+ * @lo: table that will own the event list on success
+ * @l: completed event list to add
+ *
+ * Returns: index of the new event or -1 when the table cannot grow.  The
+ * caller retains ownership of l on failure.
+ */
+static int lol_append(lol *lo, llist *l)
+{
+	int i;
+
+	// Overran the array...lets make it bigger
+	if (lo->nempty == 0 && lol_grow(lo))
+		return -1;
+
+	// Use the lowest empty index, like a scan from the start would
+	i = heap_pop(lo, lo->empty, &lo->nempty, index_before);
+	lo->array[i].l = l;
+	lo->array[i].status = L_BUILDING;
+	if (i > lo->maxi)
+		lo->maxi = i;
+	lol_hash(lo, i);
+	heap_push(lo, lo->events, &lo->nevents, i, slot_before);
+	if (l->e.sec < lo->oldest)
+		lo->oldest = l->e.sec;
+	return i;
+}
+
+// This function will check events to see if they are complete. Events
+// whose first record is known to be the last one are completed when they
+// are added, so only the time is checked here.
 static void check_events(lol *lo, time_t sec)
 {
 	int i;
+	time_t oldest = LONG_MAX;
+
+	// Nothing has timed out unless the oldest building event has
+	if (lo->oldest > sec - eoe_timeout)
+		return;
 
 	for(i=0;i<=lo->maxi; i++) {
 		lolnode *cur = &lo->array[i];
 		if (cur->status == L_BUILDING) {
 			// If eoe_timeout seconds have elapsed, we are done
-			if (cur->l->e.sec + eoe_timeout <= sec) {
-				cur->status = L_COMPLETE;
-				ready++;
-			} else if (audit_is_last_record(cur->l->e.type)) {
-				// If known to be 1 record event, we are done
-				cur->status = L_COMPLETE;
-				ready++;
-			}
+			if (cur->l->e.sec + eoe_timeout <= sec)
+				lol_complete(lo, i);
+			else if (cur->l->e.sec < oldest)
+				oldest = cur->l->e.sec;
 		}
 	}
+	lo->oldest = oldest;
 }
 
 // This function will check events to see if they are complete but not compare against a given time
@@ -288,8 +503,7 @@ static void check_events_without_time(lol *lo)
 			lnode *ln = cur->l->head;
 			while (ln) {
 				if (audit_is_last_record(ln->type)) {
-					cur->status = L_COMPLETE;
-					ready++;
+					lol_complete(lo, i);
 					break;
 				}
 				ln = ln->next;
@@ -353,21 +567,18 @@ int lol_add_record(lol *lo, char *buff)
 	}
 
 	// Now see where this belongs
-	for (i=0; i<=lo->maxi; i++) {
-		if (lo->array[i].status == L_BUILDING) {
-			l = lo->array[i].l;
-			if (events_are_equal(&l->e, &e)) {
-				free((char *)e.node);
-				if (list_append(l, &n)) {
-					/* list_append owns n.message only on success. */
-					free(n.message);
-					return 0;
-				}
-				if (fmt > l->fmt)
-					l->fmt = fmt;
-				return 1;
-			}
+	i = lol_find(lo, &e);
+	if (i >= 0) {
+		l = lo->array[i].l;
+		free((char *)e.node);
+		if (list_append(l, &n)) {
+			/* list_append owns n.message only on success. */
+			free(n.message);
+			return 0;
 		}
+		if (fmt > l->fmt)
+			l->fmt = fmt;
+		return 1;
 	}
 
 	// Eat standalone EOE, main event was already marked complete
@@ -400,12 +611,16 @@ int lol_add_record(lol *lo, char *buff)
 		free(l);
 		return 0;
 	}
-	if (lol_append(lo, l)) {
+	i = lol_append(lo, l);
+	if (i < 0) {
 		// lol_append owns l only after it has made table space for it
 		list_clear(l);
 		free(l);
 		return 0;
 	}
+	// If known to be 1 record event, we are done
+	if (audit_is_last_record(e.type))
+		lol_complete(lo, i);
 	check_events(lo,  e.sec);
 	return 1;
 }
@@ -417,10 +632,8 @@ void terminate_all_events(lol *lo)
 
 	for (i=0; i<=lo->maxi; i++) {
 		lolnode *cur = &lo->array[i];
-		if (cur->status == L_BUILDING) {
-			cur->status = L_COMPLETE;
-			ready++;
-		}
+		if (cur->status == L_BUILDING)
+			lol_complete(lo, i);
 	}
 }
 
@@ -436,23 +649,17 @@ void complete_all_events(lol *lo)
 llist* get_ready_event(lol *lo)
 {
 	int i;
-	lolnode *lowest = NULL;
+	lolnode *lowest;
 
-	if (ready == 0)
+	if (ready == 0 || lo->nevents == 0)
 		return NULL;
 
-	for (i=0; i<=lo->maxi; i++) {
-		// Look for the event with the lowest time stamp
-		lolnode *cur = &lo->array[i];
-		if (cur->status == L_EMPTY)
-			continue;
-		if (lowest == NULL)
-			lowest = cur;
-		else if (compare_event_time(&(lowest->l->e), &(cur->l->e)) == 1)
-			lowest = cur;
-	}
-
-	if (lowest && lowest->status == L_COMPLETE) {
+	// The event with the lowest time stamp is on top of the heap
+	i = lo->events[0];
+	lowest = &lo->array[i];
+	if (lowest->status == L_COMPLETE) {
+		heap_pop(lo, lo->events, &lo->nevents, slot_before);
+		heap_push(lo, lo->empty, &lo->nempty, i, index_before);
 		lowest->status = L_EMPTY;
 		ready--;
 		// Try to consolidate the array so that we iterate

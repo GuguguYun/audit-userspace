@@ -30,8 +30,9 @@ check_PROGRAMS = ilist_test slist_test format_event_test \
 	auditd_config_alloc_test ausearch_checkpt_test auditd_dispatch_test \
 	ilist_alloc_test auditd_config_manager_test auditd_log_test \
 	auditd_reconfigure_test \
-	lol_alloc_test auditctl_key_test auditctl_list_alloc_test \
-	delete_all_alloc_test ausearch_time_test auditctl_rule_file_test
+	lol_alloc_test lol_order_test auditctl_key_test \
+	auditctl_list_alloc_test delete_all_alloc_test ausearch_time_test \
+	auditctl_rule_file_test
 TESTS = $(check_PROGRAMS) ausearch_options_test.sh ausearch_checkpoint_test.sh \
 	ausearch_avc_short_comm_test.sh
 dist_check_SCRIPTS = ausearch_options_test.sh ausearch_checkpoint_test.sh \
@@ -43,6 +44,9 @@ ilist_alloc_test_SOURCES = ilist_alloc_test.c
 lol_alloc_test_CFLAGS = ${AM_CFLAGS} -I${top_srcdir}/common \
 	-I${top_srcdir}/auparse
 lol_alloc_test_SOURCES = lol_alloc_test.c
+lol_order_test_CFLAGS = ${AM_CFLAGS} -I${top_srcdir}/common \
+	-I${top_srcdir}/auparse
+lol_order_test_SOURCES = lol_order_test.c
 slist_test_LDADD = ${top_builddir}/src/ausearch-string.o
 slist_test_DEPENDENCIES = ${top_builddir}/src/ausearch-string.o
 format_event_test_CFLAGS = ${AM_CFLAGS} -D_REENTRANT -fno-strict-aliasing \

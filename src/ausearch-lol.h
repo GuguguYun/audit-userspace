@@ -35,6 +35,7 @@ typedef enum { L_EMPTY, L_BUILDING, L_COMPLETE } lol_t;
 typedef struct _lolnode{
   llist *l;			// The linked list
   int status;			// 0 = empty, 1 in use, 2 complete
+  int next;			// Next building event in the same hash bucket
 } lolnode;
 
 /* This is the linked list head. Only data elements that are 1 per
@@ -43,6 +44,12 @@ typedef struct {
   lolnode *array;
   int maxi;		// Largest index used
   int limit;		// Number of nodes in the array
+  int *buckets;		// Building events hashed by serial, -1 ends a chain
+  int *events;		// Min heap of in use indexes, oldest event on top
+  int nevents;
+  int *empty;		// Min heap of empty indexes
+  int nempty;
+  time_t oldest;	// No building event has an older time stamp
 } lol;
 
 void lol_create(lol *lo);
