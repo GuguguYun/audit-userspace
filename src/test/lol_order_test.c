@@ -62,21 +62,26 @@ int audit_name_to_msg_type(const char *name)
 }
 
 /*
- * audit_is_last_record - treat USER as a one record event and count calls
+ * counted_is_last_record - USER and EOE end an event; count the calls
  * @type: audit record type
  *
- * Returns: Non-zero for AUDIT_USER.
+ * common.h declares audit_is_last_record() const, so the calls made by
+ * ausearch-lol.c are renamed to this function, which may count them.
+ *
+ * Returns: Non-zero for AUDIT_USER and AUDIT_EOE.
  */
-int audit_is_last_record(int type)
+static int counted_is_last_record(int type)
 {
 	last_record_calls++;
-	return type == AUDIT_USER;
+	return type == AUDIT_USER || type == AUDIT_EOE;
 }
 
+#define audit_is_last_record counted_is_last_record
 #include "../ausearch-string.c"
 #include "../ausearch-avc.c"
 #include "../ausearch-llist.c"
 #include "../ausearch-lol.c"
+#undef audit_is_last_record
 
 /*
  * drain - take every ready event, the way ausearch does after each record
@@ -101,11 +106,17 @@ static void drain(lol *lo, char *out, size_t size)
 /*
  * test_order - interleaved, late, out of order and per-node records
  *
+ * The expected string is what the linear scan implementation produced.
+ * " /" marks where complete_all_events, as used for checkpoints, stops
+ * and terminate_all_events takes over.
+ *
  * Returns: None. Failures abort through assert().
  */
 static void test_order(void)
 {
 	static const char *input[] = {
+		// one record event, nothing older, comes out at once
+		"type=USER msg=audit(50.000:100): a",
 		"type=SYSCALL msg=audit(100.000:1): a",
 		"type=SYSCALL msg=audit(100.000:2): a",
 		"type=PATH msg=audit(100.000:1): a",
@@ -124,6 +135,9 @@ static void test_order(void)
 		"type=PATH msg=audit(100.000:1): a",
 		"type=EOE msg=audit(102.000:5): ",
 		"type=SYSCALL msg=audit(105.000:6): a",
+		"type=EOE msg=audit(105.000:6): ",
+		// no EOE, so only terminate_all_events completes it
+		"type=SYSCALL msg=audit(105.000:7): a",
 	};
 	char out[256] = "";
 	char buf[128];
@@ -136,12 +150,17 @@ static void test_order(void)
 		snprintf(buf, sizeof(buf), "%s\n", input[i]);
 		if (lol_add_record(&lo, buf))
 			drain(&lo, out, sizeof(out));
+		if (i == 0)
+			assert(strcmp(out, "100-1") == 0);
 	}
+	complete_all_events(&lo);
+	drain(&lo, out, sizeof(out));
+	strncat(out, " /", sizeof(out) - strlen(out) - 1);
 	terminate_all_events(&lo);
 	drain(&lo, out, sizeof(out));
 	lol_clear(&lo);
 
-	if (strcmp(out, "4-1 1-2 1b-1 2-2 3-1 1-1 5-2 6-1")) {
+	if (strcmp(out, "100-1 4-1 1-2 1b-1 2-2 3-1 1-1 5-2 6-2 / 7-1")) {
 		fprintf(stderr, "order: %s\n", out);
 		assert(0);
 	}
@@ -176,7 +195,7 @@ static void test_scale(void)
 		assert(lol_add_record(&lo, buf) == 1);
 		assert(get_ready_event(&lo) == NULL);
 	}
-	if (last_record_calls > 2 * N) {
+	if (last_record_calls < N || last_record_calls > 2 * N) {
 		fprintf(stderr, "audit_is_last_record called %lu times for %d "
 			"events\n", last_record_calls, N);
 		assert(0);
