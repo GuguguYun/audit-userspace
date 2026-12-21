@@ -127,7 +127,7 @@ static void test_order(void)
 		"type=EOE msg=audit(100.000:9): ",
 		// same time stamp on another node is another event
 		"node=b type=SYSCALL msg=audit(100.000:1): a",
-		// older than everything so far
+		// older than every open event
 		"type=SYSCALL msg=audit(99.000:4): a",
 		// times out every event of second 100 and before
 		"type=SYSCALL msg=audit(102.000:5): a",
@@ -153,6 +153,7 @@ static void test_order(void)
 		if (i == 0)
 			assert(strcmp(out, "100-1") == 0);
 	}
+	assert(strcmp(out, "100-1 4-1 1-2 1b-1 2-2 3-1 1-1 5-2") == 0);
 	complete_all_events(&lo);
 	drain(&lo, out, sizeof(out));
 	strncat(out, " /", sizeof(out) - strlen(out) - 1);
