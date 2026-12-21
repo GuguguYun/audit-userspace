@@ -97,10 +97,10 @@ append_oom_test_LDADD = ${top_builddir}/auparse/libauparse.la \
 	${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
 append_oom_test_DEPENDENCIES = ${top_builddir}/auparse/libauparse.la ${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
 
-# Linker wrapping makes every uid and gid unknown and counts the lookups.
+# Linker wrapping makes every account unknown and counts the lookups.
 lookup_miss_test_SOURCES = lookup_miss_test.c
 lookup_miss_test_LDFLAGS = ${STATIC_LINK} -Wl,--wrap=getpwuid \
-	-Wl,--wrap=getpwuid_r -Wl,--wrap=getgrgid_r
+	-Wl,--wrap=getpwuid_r -Wl,--wrap=getpwnam_r -Wl,--wrap=getgrgid_r
 lookup_miss_test_LDADD = ${top_builddir}/auparse/libauparse.la \
 	${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
 lookup_miss_test_DEPENDENCIES = ${top_builddir}/auparse/libauparse.la ${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
