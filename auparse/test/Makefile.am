@@ -42,9 +42,9 @@ endif
 if BUILD_STATIC
 STATIC_LINK = -static
 noinst_PROGRAMS += databuf_test lru_cache_test uid_name_wrap_test \
-	append_oom_test
+	append_oom_test lookup_miss_test
 TESTS += databuf_test lru_cache_test uid_name_wrap_test \
-	append_oom_test
+	append_oom_test lookup_miss_test
 endif
 
 lookup_test_SOURCES = lookup_test.c
@@ -96,6 +96,14 @@ append_oom_test_LDFLAGS = ${STATIC_LINK} -Wl,--wrap=malloc
 append_oom_test_LDADD = ${top_builddir}/auparse/libauparse.la \
 	${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
 append_oom_test_DEPENDENCIES = ${top_builddir}/auparse/libauparse.la ${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
+
+# Linker wrapping makes every uid and gid unknown and counts the lookups.
+lookup_miss_test_SOURCES = lookup_miss_test.c
+lookup_miss_test_LDFLAGS = ${STATIC_LINK} -Wl,--wrap=getpwuid \
+	-Wl,--wrap=getpwuid_r -Wl,--wrap=getgrgid_r
+lookup_miss_test_LDADD = ${top_builddir}/auparse/libauparse.la \
+	${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
+lookup_miss_test_DEPENDENCIES = ${top_builddir}/auparse/libauparse.la ${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
 endif
 
 drop_srcdir = sed 's,$(srcdir)/test,test,'
